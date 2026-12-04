@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10243a">
+  <title>RFID Middleware</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='simple_dashboard.css') }}">
+  <script src="{{ url_for('static', filename='simple_dashboard.js') }}" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-mark" aria-hidden="true">RF</div>
+    <div class="brand-copy">
+      <h1>RFID Middleware</h1>
+      <p>Item master and live scan results</p>
+    </div>
+    <div class="service-state"><span id="service-dot"></span><span id="service-label">Connecting</span></div>
+  </header>
+
+  <main class="page">
+    <nav class="tabs" aria-label="Dashboard sections">
+      <button class="tab active" type="button" data-view="import-view">Import Excel</button>
+      <button class="tab" type="button" data-view="items-view">Item table <span id="item-count">0</span></button>
+      <button class="tab" type="button" data-view="scans-view">RFID results <span class="live-dot"></span></button>
+    </nav>
+
+    <section class="view active" id="import-view">
+      <div class="section-heading">
+        <div><span class="eyebrow">ITEM MASTER</span><h2>Import spreadsheet</h2>
+          <p>Upload an Excel workbook or CSV to add or update items in the JSON data file.</p></div>
+      </div>
+      <form class="upload-card" id="import-form">
+        <div class="upload-icon" aria-hidden="true">↑</div>
+        <div class="upload-copy"><strong>Choose an Excel or CSV file</strong>
+          <span>Supported: .xlsx and .csv</span></div>
+        <label class="button button-secondary" for="spreadsheet">Browse files</label>
+        <input id="spreadsheet" type="file" accept=".xlsx,.csv" hidden>
+        <span class="file-name" id="file-name">No file selected</span>
+        <button class="button button-cancel" id="cancel-file" type="button" disabled>Cancel file</button>
+        <button class="button button-primary" id="import-button" type="submit" disabled>Import items</button>
+      </form>
+      <div class="info-card">
+        <strong>Required columns</strong>
+        <span>item_name (or Item name)</span><span>epc (or Serial number)</span>
+        <span class="optional-label">Optional</span><span>barcode_number (or Barcode)</span><span>reusable (or rfid_reusable)</span><span>tag_status (or Tag status)</span><span>whitelisted</span>
+        <p>Rows with an existing EPC update that item. EPC values are normalized to uppercase.</p>
+      </div>
+      <div class="import-result" id="import-result" hidden></div>
+      <button class="text-action" id="view-items-button" type="button">View current item table →</button>
+    </section>
+
+    <section class="view" id="items-view">
+      <div class="section-heading row-heading">
+        <div><span class="eyebrow">JSON ITEM DATA</span><h2>Item table</h2>
+          <p>Current records loaded from the item master.</p></div>
+        <button class="button button-secondary" id="reload-items" type="button">Reload table</button>
+      </div>
+      <div class="table-shell">
+        <table>
+          <thead><tr><th>ITEM NAME</th><th>EPC</th><th>BARCODE NUMBER</th><th>REUSABLE</th><th>WHITELISTED</th><th>TAG STATUS</th></tr></thead>
+          <tbody id="items-body"><tr><td colspan="6" class="empty">Loading item data...</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="view" id="scans-view">
+      <div class="section-heading row-heading">
+        <div><span class="eyebrow">READER ACTIVITY</span><h2>RFID scan results</h2>
+          <p>New tag detections, shown in console style.</p></div>
+      </div>
+      <div class="console-shell">
+        <div class="console-top"><span class="console-lights"><i></i><i></i><i></i></span><span>RFID scan output</span><span class="console-live"><i></i> LIVE</span></div>
+        <div class="console" id="scan-console" role="log" aria-live="polite">
+          <div class="console-muted">Waiting for the first tag detection...</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10243a">
+  <title>RFID Operations</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
+  <script src="{{ url_for('static', filename='dashboard.js') }}" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32" fill="none">
+          <path d="M11 10.5a8 8 0 0 0 0 11M21 10.5a8 8 0 0 1 0 11M7 7a13 13 0 0 0 0 18M25 7a13 13 0 0 1 0 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+          <circle cx="16" cy="16" r="2.6" fill="currentColor"/>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-name">RFID Operations</div>
+        <div class="brand-caption">Reader and item control</div>
+      </div>
+    </div>
+    <div class="connection-box">
+      <span class="connection-dot" id="connection-dot"></span>
+      <div class="connection-copy">
+        <span class="connection-label">LOCAL SERVICE</span>
+        <span class="connection-address" id="service-address">Checking connection...</span>
+      </div>
+      <button class="button button-quiet button-small" id="refresh-button" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <main class="page">
+    <section class="intro-row">
+      <div>
+        <p class="eyebrow">LIVE CONTROL PANEL</p>
+        <h1>System overview</h1>
+        <p class="intro-copy">Monitor the FX9600, manage master items, and control identification mode.</p>
+      </div>
+      <div class="updated-label">Updated <span id="last-updated">--</span></div>
+    </section>
+
+    <section class="status-grid" aria-label="Current system status">
+      <article class="status-card">
+        <div class="status-card-top"><span class="status-icon icon-service">S</span><span class="card-label">SERVICE</span></div>
+        <div class="status-value" id="service-status">Connecting</div>
+        <div class="status-foot" id="service-foot">Waiting for health response</div>
+      </article>
+      <article class="status-card">
+        <div class="status-card-top"><span class="status-icon icon-reader">R</span><span class="card-label">FX9600 READER</span></div>
+        <div class="status-value" id="reader-status">--</div>
+        <div class="status-foot">Reader address</div>
+      </article>
+      <article class="status-card">
+        <div class="status-card-top"><span class="status-icon icon-alarm">1</span><span class="card-label">GPO 1 / ALARM</span></div>
+        <div class="status-value" id="gpo1-status">Unknown</div>
+        <div class="status-foot">Alarm relay</div>
+      </article>
+      <article class="status-card">
+        <div class="status-card-top"><span class="status-icon icon-idle">4</span><span class="card-label">GPO 4 / IDLE</span></div>
+        <div class="status-value" id="gpo4-status">Unknown</div>
+        <div class="status-foot">Idle indicator</div>
+      </article>
+      <article class="status-card">
+        <div class="status-card-top"><span class="status-icon icon-mode">M</span><span class="card-label">OPERATING MODE</span></div>
+        <div class="status-value" id="mode-status">--</div>
+        <div class="status-foot" id="mode-foot">RFID handling mode</div>
+      </article>
+    </section>
+
+    <section class="panel operations-panel">
+      <div class="panel-heading">
+        <div>
+          <p class="eyebrow">ACTIONS</p>
+          <h2>Reader operations</h2>
+        </div>
+        <span class="panel-note">EPC check reports the decision; it does not switch the relay.</span>
+      </div>
+      <div class="operation-row">
+        <div class="mode-actions">
+          <button class="button button-secondary" id="normal-mode-button" type="button">Normal gate mode</button>
+          <button class="button button-primary" id="identification-mode-button" type="button">Start identification</button>
+        </div>
+        <form class="epc-check" id="epc-check-form">
+          <label class="sr-only" for="check-epc">EPC to check</label>
+          <input id="check-epc" name="epc" type="text" placeholder="Enter EPC to check" autocomplete="off">
+          <button class="button button-dark" type="submit">Check EPC</button>
+        </form>
+      </div>
+      <div class="check-result" id="check-result" hidden></div>
+    </section>
+
+    <section class="panel items-panel">
+      <div class="panel-heading items-heading">
+        <div>
+          <p class="eyebrow">INVENTORY</p>
+          <h2>Item master <span class="count-pill" id="item-count">0</span></h2>
+        </div>
+        <div class="items-toolbar">
+          <button class="button button-secondary button-small" id="refresh-items-button" type="button">Reload items</button>
+          <button class="button button-primary button-small" id="add-item-button" type="button">+ Add item</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th class="select-column"><input type="checkbox" id="select-all" aria-label="Select all items"></th>
+              <th>ITEM ID</th>
+              <th>ITEM NAME</th>
+              <th>EPC</th>
+              <th>REUSABLE</th>
+              <th>WHITELISTED</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="items-body">
+            <tr><td colspan="7" class="empty-state">Loading item master...</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="table-actions">
+        <span class="selection-hint" id="selection-hint">Select items to use bulk actions.</span>
+        <div class="bulk-actions">
+          <button class="button button-quiet button-small" id="pos-button" type="button" disabled>POS: whitelist selected</button>
+          <button class="button button-danger-quiet button-small" id="delete-button" type="button" disabled>Delete selected</button>
+        </div>
+      </div>
+    </section>
+
+    <footer class="page-footer">
+      <span>RFID Middleware</span>
+      <span>Tag absence timeout: <strong>4 seconds</strong></span>
+    </footer>
+  </main>
+
+  <dialog class="item-dialog" id="item-dialog">
+    <form id="item-form" method="dialog">
+      <div class="dialog-header">
+        <div>
+          <p class="eyebrow">ITEM MASTER</p>
+          <h2 id="dialog-title">Add item</h2>
+        </div>
+        <button class="icon-button" id="close-dialog" type="button" aria-label="Close">×</button>
+      </div>
+      <input id="item-original-id" type="hidden">
+      <label class="form-field"><span>Item ID</span><input id="item-id" type="number" required></label>
+      <label class="form-field"><span>Item name</span><input id="item-name" type="text" required maxlength="120"></label>
+      <label class="form-field"><span>EPC</span><input id="item-epc" type="text" required autocomplete="off"></label>
+      <div class="check-fields">
+        <label><input id="item-reusable" type="checkbox"> Reusable</label>
+        <label><input id="item-whitelisted" type="checkbox"> Whitelisted</label>
+      </div>
+      <div class="dialog-actions">
+        <button class="button button-secondary" id="cancel-dialog" type="button">Cancel</button>
+        <button class="button button-primary" type="submit">Save item</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

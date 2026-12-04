@@ -1,0 +1,9 @@
+{% extends 'base.html' %}
+{% block title %}RFID Reading | GateControl{% endblock %}
+{% block page_label %}RFID reading{% endblock %}
+{% block content %}
+<section class="page-heading"><div><div class="eyebrow">LIVE OPERATIONS</div><h1>RFID reading</h1><p>Monitor tag detections and gate decisions in real time.</p></div><div class="heading-actions"><button class="btn btn-outline-secondary" id="rfid-clear"><i class="bi bi-eraser me-2"></i>Clear console</button><button class="btn btn-outline-danger" id="rfid-stop"><i class="bi bi-stop-fill me-2"></i>Stop reading</button><button class="btn btn-success" id="rfid-start"><i class="bi bi-play-fill me-2"></i>Start reading</button></div></section>
+<div class="reading-banner"><div><span class="reading-label">READING STATUS</span><strong id="reading-state"><i class="status-dot"></i> Checking</strong></div><span class="reading-hint" id="reading-hint">Connect the reader from Reader Setup before starting inventory.</span></div>
+<section class="console-panel mt-3"><div class="console-title"><span><i class="bi bi-terminal"></i> Event console</span><span>Latest event at bottom</span></div><div id="rfid-console" class="console-body"><div class="console-empty">Waiting for the first RFID event.</div></div></section>
+<section class="panel-card"><div class="panel-heading"><div><h2>Live tag events</h2><p>New detections from the FX9600, polled from the Flask API</p></div><span class="live-label"><i></i> LIVE</span></div><div class="table-responsive live-events-scroll" style="max-height:300px;overflow-y:auto;overflow-x:auto"><table class="table data-table"><thead><tr><th>TIME</th><th>EPC</th><th>ITEM</th><th>REUSABLE</th><th>WHITELISTED</th><th>DECISION</th></tr></thead><tbody id="rfid-events-body"><tr><td colspan="6" class="empty-cell">Waiting for tag detections…</td></tr></tbody></table></div></section>
+{% endblock %}

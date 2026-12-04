@@ -1,0 +1,8 @@
+{% extends 'base.html' %}
+{% block title %}Event History | GateControl{% endblock %}
+{% block page_label %}Event history{% endblock %}
+{% block content %}
+<section class="page-heading"><div><div class="eyebrow">AUDIT TRAIL</div><h1>RFID event history</h1><p>Saved tag detections and decisions, including EPCs no longer in the active item list.</p></div><a class="btn btn-outline-secondary" href="{{ url_for('export_history_api') }}"><i class="bi bi-download me-2"></i>Export CSV</a></section>
+<div class="notice-card mb-3"><i class="bi bi-info-circle"></i><div><strong>Detection history</strong><p>These records confirm that an EPC was detected and show the middleware decision. A tag read alone does not confirm the direction or completion of a physical gate crossing.</p></div></div>
+<section class="panel-card"><div class="items-toolbar"><div class="search-box"><i class="bi bi-search"></i><input id="history-search" class="form-control" placeholder="Search EPC or item"></div><input id="history-date" class="form-control filter-select" type="date" aria-label="Filter by date"><select id="history-decision" class="form-select filter-select"><option value="">All decisions</option><option>ALLOWED</option><option>ALARM</option><option>UNKNOWN</option></select><button class="btn btn-outline-secondary" id="history-refresh"><i class="bi bi-arrow-clockwise"></i></button></div><div class="table-responsive"><table class="table data-table"><thead><tr><th>DATE / TIME</th><th>EPC</th><th>ITEM</th><th>REUSABLE</th><th>WHITELISTED</th><th>DECISION</th><th>REASON</th></tr></thead><tbody id="history-body"><tr><td colspan="7" class="empty-cell">Loading history…</td></tr></tbody></table></div><div class="table-caption" id="history-caption"></div></section>
+{% endblock %}
