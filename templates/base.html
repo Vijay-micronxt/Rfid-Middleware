@@ -10,11 +10,10 @@
 </head>
 <body data-page="{{ active_page }}">
   <aside class="sidebar">
-    <a class="brand" href="{{ url_for('dashboard_page') }}"><span class="brand-mark"><i class="bi bi-broadcast-pin"></i></span><span>Gate<span class="brand-light">Control</span><small>RFID middleware</small></span></a>
+    <a class="brand" href="{{ url_for('rfid_page') }}"><span class="brand-mark"><i class="bi bi-broadcast-pin"></i></span><span>Gate<span class="brand-light">Control</span><small>RFID middleware</small></span></a>
     <div class="nav-label">WORKSPACE</div>
     <nav class="side-nav">
-      <a class="{% if active_page == 'dashboard' %}active{% endif %}" href="{{ url_for('dashboard_page') }}"><i class="bi bi-grid-1x2"></i> Dashboard</a>
-      <a class="{% if active_page == 'reader' %}active{% endif %}" href="{{ url_for('reader_page') }}"><i class="bi bi-router"></i> Reader setup</a>
+      <a class="{% if active_page == 'reader' %}active{% endif %}" href="{{ url_for('reader_page') }}"><i class="bi bi-router"></i> Setup</a>
       <a class="{% if active_page == 'items' %}active{% endif %}" href="{{ url_for('items_page') }}"><i class="bi bi-box-seam"></i> Items</a>
       <a class="{% if active_page == 'rfid' %}active{% endif %}" href="{{ url_for('rfid_page') }}"><i class="bi bi-upc-scan"></i> RFID reading</a>
     </nav>
