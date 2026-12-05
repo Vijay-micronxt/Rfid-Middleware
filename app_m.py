@@ -17,7 +17,7 @@ from pathlib import Path
 
 import requests
 import urllib3
-from flask import Flask, Response, request, jsonify, render_template
+from flask import Flask, Response, request, jsonify, render_template, redirect
 from werkzeug.serving import make_server
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -73,6 +73,8 @@ NO_ITEMS_NOTIFY_URL = (
     "rfid_retail.middleware.notify"
 )
 NO_ITEMS_NOTIFY_MESSAGE = "there are no items"
+EMPTY_ITEMS_NOTIFY_INTERVAL = 15
+EMPTY_ITEMS_NOTIFY_MESSAGE = NO_ITEMS_NOTIFY_MESSAGE
 #ITEMS_EXCEL_PATH = r"C:\path\to\items.xlsx"
 
 # ------------------------------------------------------------
@@ -320,7 +322,7 @@ def notify_no_items():
     try:
         response = requests.post(
             NO_ITEMS_NOTIFY_URL,
-            json={"message": NO_ITEMS_NOTIFY_MESSAGE},
+            json={"message": EMPTY_ITEMS_NOTIFY_MESSAGE},
             timeout=5,
         )
         response.raise_for_status()
@@ -342,17 +344,27 @@ def notify_no_items():
         return False
 
 def empty_items_notification_monitor():
-    """Check for an empty item master every 15 seconds and notify ERP once."""
+    """Notify after the item master has remained empty for the configured interval."""
 
     global empty_items_notified
+    empty_since = None
+    last_attempt = None
 
-    while not empty_items_monitor_stop.wait(15):
+    while not empty_items_monitor_stop.wait(0.5):
         with items_lock:
             items_empty = not load_items()
         if items_empty:
-            notify_no_items()
+            now = time.monotonic()
+            if empty_since is None:
+                empty_since = now
+            due_since = empty_since if last_attempt is None else last_attempt
+            if not empty_items_notified and now >= due_since + EMPTY_ITEMS_NOTIFY_INTERVAL:
+                if not notify_no_items():
+                    last_attempt = now
         else:
             empty_items_notified = False
+            empty_since = None
+            last_attempt = None
 
 
 def normalize_epc(epc):
@@ -533,6 +545,7 @@ def load_saved_settings():
     global READER_IP, READER_USERNAME, READER_PASSWORD
     global READER_PORT, READER_BASE_URL, PYTHON_IP, RFID_ENDPOINT
     global TAG_TIMEOUT, IDENTIFICATION_REARM_TIMEOUT, RELAY_ON_DURATION
+    global EMPTY_ITEMS_NOTIFY_INTERVAL, EMPTY_ITEMS_NOTIFY_MESSAGE
 
     try:
         with open(SETTINGS_FILE, "r", encoding="utf-8") as file:
@@ -563,6 +576,17 @@ def load_saved_settings():
         if 0.1 <= relay_duration <= 60:
             RELAY_ON_DURATION = relay_duration
 
+        notify_interval = int(
+            settings.get("empty_items_notify_interval", EMPTY_ITEMS_NOTIFY_INTERVAL)
+        )
+        if 1 <= notify_interval <= 86400:
+            EMPTY_ITEMS_NOTIFY_INTERVAL = notify_interval
+        notify_message = str(
+            settings.get("empty_items_notify_message", EMPTY_ITEMS_NOTIFY_MESSAGE)
+        ).strip()
+        if notify_message and len(notify_message) <= 1000:
+            EMPTY_ITEMS_NOTIFY_MESSAGE = notify_message
+
     except (TypeError, ValueError):
         print("[SETTINGS] Saved settings are invalid; using defaults.")
 
@@ -577,6 +601,8 @@ def current_settings(include_password=False):
         "rfid_endpoint": RFID_ENDPOINT,
         "tag_timeout": TAG_TIMEOUT,
         "relay_on_duration": RELAY_ON_DURATION,
+        "empty_items_notify_interval": EMPTY_ITEMS_NOTIFY_INTERVAL,
+        "empty_items_notify_message": EMPTY_ITEMS_NOTIFY_MESSAGE,
         "alarm_mode": "Reusable items or non-whitelisted items trigger GPO1",
     }
     if include_password:
@@ -619,6 +645,8 @@ def save_application_settings(settings):
         "middleware_ip": middleware_ip,
         "tag_timeout": timeout,
         "relay_on_duration": relay_duration,
+        "empty_items_notify_interval": EMPTY_ITEMS_NOTIFY_INTERVAL,
+        "empty_items_notify_message": EMPTY_ITEMS_NOTIFY_MESSAGE,
     }
     temporary_path = SETTINGS_FILE.with_suffix(".tmp")
     with open(temporary_path, "w", encoding="utf-8") as file:
@@ -635,6 +663,40 @@ def save_application_settings(settings):
     TAG_TIMEOUT = timeout
     IDENTIFICATION_REARM_TIMEOUT = timeout
     RELAY_ON_DURATION = relay_duration
+
+
+def save_empty_items_notification_settings(settings):
+    """Validate and persist the empty-item notification interval and message."""
+
+    global EMPTY_ITEMS_NOTIFY_INTERVAL, EMPTY_ITEMS_NOTIFY_MESSAGE
+    try:
+        interval = int(settings.get("interval"))
+    except (TypeError, ValueError) as error:
+        raise ValueError("Notification interval must be a whole number of seconds.") from error
+    message = str(settings.get("message", "")).strip()
+    if not 1 <= interval <= 86400:
+        raise ValueError("Notification interval must be between 1 and 86400 seconds.")
+    if not message:
+        raise ValueError("Notification message cannot be empty.")
+    if len(message) > 1000:
+        raise ValueError("Notification message must be 1000 characters or fewer.")
+
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as file:
+            persisted = json.load(file)
+    except (OSError, json.JSONDecodeError):
+        persisted = {}
+    if not isinstance(persisted, dict):
+        persisted = {}
+    persisted["empty_items_notify_interval"] = interval
+    persisted["empty_items_notify_message"] = message
+    temporary_path = SETTINGS_FILE.with_suffix(".tmp")
+    with open(temporary_path, "w", encoding="utf-8") as file:
+        json.dump(persisted, file, indent=2)
+    temporary_path.replace(SETTINGS_FILE)
+
+    EMPTY_ITEMS_NOTIFY_INTERVAL = interval
+    EMPTY_ITEMS_NOTIFY_MESSAGE = message
 
 
 def load_history():
@@ -1728,8 +1790,8 @@ def health():
 # ============================================================
 
 @app.route("/")
-def dashboard_page():
-    return render_template("dashboard.html", active_page="dashboard")
+def home_page():
+    return redirect("/rfid")
 
 
 @app.route("/reader")
@@ -1978,6 +2040,23 @@ def update_settings_api():
     except (OSError, TypeError, ValueError) as error:
         return jsonify({"status": "error", "message": str(error)}), 400
     return jsonify({"status": "success", "settings": current_settings(), "message": "Settings saved."}), 200
+
+
+@app.route("/api/settings/empty-items-notification", methods=["POST"])
+def update_empty_items_notification_settings_api():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"status": "error", "message": "Notification settings JSON is required."}), 400
+    try:
+        save_empty_items_notification_settings(data)
+    except (OSError, TypeError, ValueError) as error:
+        return jsonify({"status": "error", "message": str(error)}), 400
+    return jsonify({
+        "status": "success",
+        "interval": EMPTY_ITEMS_NOTIFY_INTERVAL,
+        "notification_message": EMPTY_ITEMS_NOTIFY_MESSAGE,
+        "message": "Empty-item notification settings saved.",
+    }), 200
 
 
 @app.route("/api/dashboard/summary", methods=["GET"])
@@ -2389,9 +2468,6 @@ def delete_items():
             save_items(items)
             rebuild_item_index(items)
 
-        if deleted_count > 0 and not items:
-            notify_no_items()
-
         return jsonify({
             "status": "success",
             "deleted": deleted_count
@@ -2696,8 +2772,6 @@ def main():
             sys.exit(1)
 
     items = load_items()
-    if not items:
-        notify_no_items()
     # Migrate older item masters to the current EPC, barcode, and status schema.
     if any(
         isinstance(item, dict)

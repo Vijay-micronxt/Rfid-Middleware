@@ -238,6 +238,23 @@
     const form = $("#reader-settings-form");
     if (!form) return;
     form.addEventListener("submit", (event) => { event.preventDefault(); saveReaderSettings().catch((error) => toast(error.message, true)); });
+    const emptyItemsNotificationForm = $("#empty-items-notification-form");
+    if (emptyItemsNotificationForm) {
+      emptyItemsNotificationForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        try {
+          const result = await api("/api/settings/empty-items-notification", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              interval: Number($("#empty-items-notify-interval").value),
+              message: $("#empty-items-notify-message").value,
+            }),
+          });
+          toast(result.message);
+        } catch (error) { toast(error.message, true); }
+      });
+    }
     const reportFilterForm = $("#report-filter-form");
     if (reportFilterForm) {
       const durationInput = $("#report-filter-duration");
