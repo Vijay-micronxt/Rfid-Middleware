@@ -179,6 +179,8 @@ monitor_thread = None
 monitor_stop_event = threading.Event()
 empty_items_monitor_thread = None
 empty_items_monitor_stop = threading.Event()
+# True once ERP has been told the item list is empty, until items exist again.
+empty_items_notified = False
 
 
 # ------------------------------------------------------------
@@ -275,6 +277,8 @@ def save_items(items):
     Save items to items.json.
     """
 
+    global empty_items_notified
+
     try:
         temporary_path = ITEMS_FILE.with_suffix(".tmp")
         with open(temporary_path, "w", encoding="utf-8") as file:
@@ -289,6 +293,9 @@ def save_items(items):
 
         temporary_path.replace(ITEMS_FILE)
 
+        if items:
+            empty_items_notified = False
+
         return True
 
     except Exception as e:
@@ -300,7 +307,15 @@ def save_items(items):
 
 
 def notify_no_items():
-    """Tell the ERP middleware that the local item master is empty."""
+    """Tell the ERP middleware that the local item master is empty.
+
+    Sent once: nothing more until items exist again. A failed call is retried.
+    """
+
+    global empty_items_notified
+
+    if empty_items_notified:
+        return True
 
     try:
         response = requests.post(
@@ -320,19 +335,24 @@ def notify_no_items():
             return False
 
         print("[ITEMS] Empty-list notification sent.")
+        empty_items_notified = True
         return True
     except requests.exceptions.RequestException as error:
         print(f"[ITEMS] Could not send empty-list notification: {error}")
         return False
 
 def empty_items_notification_monitor():
-    """Check for an empty item master every 10 seconds and notify ERP."""
+    """Check for an empty item master every 15 seconds and notify ERP once."""
+
+    global empty_items_notified
 
     while not empty_items_monitor_stop.wait(15):
         with items_lock:
             items_empty = not load_items()
         if items_empty:
             notify_no_items()
+        else:
+            empty_items_notified = False
 
 
 def normalize_epc(epc):
