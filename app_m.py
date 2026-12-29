@@ -11,6 +11,7 @@ import threading
 import time
 import zipfile
 import xml.etree.ElementTree as ET
+from urllib.parse import urlparse
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -47,12 +48,27 @@ VERIFY_SSL = False
 # ------------------------------------------------------------
 
 PYTHON_HOST = "0.0.0.0"
-PYTHON_IP = "192.168.1.4"
 PYTHON_PORT = 5000
 
-RFID_ENDPOINT = (
-    f"http://{PYTHON_IP}:{PYTHON_PORT}/api/rfid"
-)
+
+def middleware_addresses():
+    """Ask the OS which local IPv4 address it would use to reach the reader."""
+    try:
+        reader = ipaddress.IPv4Address(READER_IP.strip())
+        if reader.is_unspecified:
+            raise ValueError("Missing reader address")
+        # UDP connect selects a route without sending data to the reader.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+            route.connect((str(reader), READER_PORT))
+            local_ip = route.getsockname()[0]
+    except (OSError, ValueError, OverflowError):
+        local_ip = ""
+
+    return {
+        "middleware_ip": local_ip,
+        "rfid_endpoint": f"http://{local_ip}:{PYTHON_PORT}/api/rfid" if local_ip else "",
+    }
+
 
 
 # ------------------------------------------------------------
@@ -69,12 +85,13 @@ ITEMS_EXCEL_PATH = None
 
 # Notify the ERP endpoint when the item master is empty.
 NO_ITEMS_NOTIFY_URL = (
-    "http://192.168.0.102:8088/api/method/"
+    "https://apparel-demo.storenxt.in/api/method/"
     "rfid_retail.middleware.notify"
 )
 NO_ITEMS_NOTIFY_MESSAGE = "there are no items"
 EMPTY_ITEMS_NOTIFY_INTERVAL = 15
 EMPTY_ITEMS_NOTIFY_MESSAGE = NO_ITEMS_NOTIFY_MESSAGE
+READER_HEALTH_CHECK_INTERVAL = 5
 #ITEMS_EXCEL_PATH = r"C:\path\to\items.xlsx"
 
 # ------------------------------------------------------------
@@ -145,8 +162,15 @@ def log_item_api_response(response):
 
 reader_token = None
 reader_inventory_running = False
+reader_connection_reachable = False
+reader_connection_lost = False
+READER_CONNECT_ERROR = "can't connect check the reader credentials"
+MISSING_READER_CREDENTIALS = "Check for credentials"
+reader_connect_error = None
+reader_start_error = None
 
 token_lock = threading.Lock()
+reader_mode_lock = threading.Lock()
 items_lock = threading.Lock()
 tag_lock = threading.Lock()
 relay_lock = threading.Lock()
@@ -181,8 +205,9 @@ monitor_thread = None
 monitor_stop_event = threading.Event()
 empty_items_monitor_thread = None
 empty_items_monitor_stop = threading.Event()
-# True once ERP has been told the item list is empty, until items exist again.
-empty_items_notified = False
+empty_items_notice = None
+reader_connection_monitor_thread = None
+reader_connection_monitor_stop = threading.Event()
 
 
 # ------------------------------------------------------------
@@ -279,8 +304,6 @@ def save_items(items):
     Save items to items.json.
     """
 
-    global empty_items_notified
-
     try:
         temporary_path = ITEMS_FILE.with_suffix(".tmp")
         with open(temporary_path, "w", encoding="utf-8") as file:
@@ -295,9 +318,6 @@ def save_items(items):
 
         temporary_path.replace(ITEMS_FILE)
 
-        if items:
-            empty_items_notified = False
-
         return True
 
     except Exception as e:
@@ -308,22 +328,21 @@ def save_items(items):
         return False
 
 
-def notify_no_items():
-    """Tell the ERP middleware that the local item master is empty.
-
-    Sent once: nothing more until items exist again. A failed call is retried.
-    """
-
-    global empty_items_notified
-
-    if empty_items_notified:
-        return True
+def notify_no_items(message):
+    """Tell the ERP middleware that the local item master is empty."""
 
     try:
         response = requests.post(
             NO_ITEMS_NOTIFY_URL,
-            json={"message": EMPTY_ITEMS_NOTIFY_MESSAGE},
+            json={"message": message},
             timeout=5,
+        )
+        response_body = response.text.strip() or "<empty response body>"
+        if len(response_body) > 4000:
+            response_body = response_body[:4000] + "... <truncated>"
+        print(
+            f"[ITEMS] Notification API response | HTTP {response.status_code} "
+            f"| {response_body}"
         )
         response.raise_for_status()
 
@@ -337,16 +356,15 @@ def notify_no_items():
             return False
 
         print("[ITEMS] Empty-list notification sent.")
-        empty_items_notified = True
         return True
     except requests.exceptions.RequestException as error:
         print(f"[ITEMS] Could not send empty-list notification: {error}")
         return False
 
 def empty_items_notification_monitor():
-    """Notify after the item master has remained empty for the configured interval."""
+    """Notify at the configured interval for as long as the item list is empty."""
 
-    global empty_items_notified
+    global empty_items_notice
     empty_since = None
     last_attempt = None
 
@@ -358,13 +376,52 @@ def empty_items_notification_monitor():
             if empty_since is None:
                 empty_since = now
             due_since = empty_since if last_attempt is None else last_attempt
-            if not empty_items_notified and now >= due_since + EMPTY_ITEMS_NOTIFY_INTERVAL:
-                if not notify_no_items():
-                    last_attempt = now
+            if now >= due_since + EMPTY_ITEMS_NOTIFY_INTERVAL:
+                message = EMPTY_ITEMS_NOTIFY_MESSAGE
+                empty_items_notice = {"id": str(time.time_ns()), "message": message}
+                notify_no_items(message)
+                last_attempt = now
         else:
-            empty_items_notified = False
+            empty_items_notice = None
             empty_since = None
             last_attempt = None
+
+
+def reader_connection_monitor():
+    """Heartbeat the connected reader and track its reachability for the UI."""
+    global reader_connection_reachable, reader_connection_lost
+    disconnected_since = None
+
+    while not reader_connection_monitor_stop.wait(READER_HEALTH_CHECK_INTERVAL):
+        token = reader_token
+        if not token:
+            reader_connection_reachable = False
+            reader_connection_lost = False
+            disconnected_since = None
+            continue
+
+        try:
+            response = request_reader_mode("GET", token)
+            response.raise_for_status()
+            reader_connection_reachable = True
+            reader_connection_lost = False
+            if disconnected_since is not None:
+                print("[READER] Connection restored.")
+            disconnected_since = None
+        except (requests.exceptions.RequestException, ValueError, AttributeError) as error:
+            if reader_token is None:
+                reader_connection_reachable = False
+                reader_connection_lost = False
+                disconnected_since = None
+                continue
+
+            reader_connection_reachable = False
+            reader_connection_lost = True
+
+            now = time.monotonic()
+            if disconnected_since is None:
+                disconnected_since = now
+                print(f"[READER] Heartbeat failed; reader appears disconnected: {error}")
 
 
 def normalize_epc(epc):
@@ -540,42 +597,33 @@ def parse_spreadsheet_bool(value, field_name):
 
 
 def load_saved_settings():
-    """Load reader/network settings persisted by the Settings page."""
+    """Load settings and report whether saved reader credentials are ready to use."""
 
     global READER_IP, READER_USERNAME, READER_PASSWORD
-    global READER_PORT, READER_BASE_URL, PYTHON_IP, RFID_ENDPOINT
+    global READER_PORT, READER_BASE_URL
     global TAG_TIMEOUT, IDENTIFICATION_REARM_TIMEOUT, RELAY_ON_DURATION
     global EMPTY_ITEMS_NOTIFY_INTERVAL, EMPTY_ITEMS_NOTIFY_MESSAGE
+    global reader_connect_error
 
+    reader_connect_error = MISSING_READER_CREDENTIALS
     try:
         with open(SETTINGS_FILE, "r", encoding="utf-8") as file:
             settings = json.load(file)
-    except (OSError, json.JSONDecodeError):
-        return
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(settings, dict):
+        return False
+    has_credentials = all(
+        isinstance(settings.get(key), str) and settings[key].strip()
+        for key in ("reader_ip", "reader_username", "reader_password")
+    )
+    if has_credentials:
+        reader_connect_error = None
 
+    # Notification settings are independent of the reader connection settings.
+    # Load them first so a missing or invalid reader IP cannot prevent UI-saved
+    # notification preferences from taking effect after a restart.
     try:
-        reader_ip = str(settings.get("reader_ip", READER_IP)).strip()
-        ipaddress.ip_address(reader_ip)
-        READER_IP = reader_ip
-        READER_USERNAME = str(settings.get("reader_username", READER_USERNAME)).strip()
-        READER_PASSWORD = str(settings.get("reader_password", READER_PASSWORD))
-        READER_PORT = int(settings.get("reader_port", READER_PORT))
-        READER_BASE_URL = f"https://{READER_IP}:{READER_PORT}"
-
-        middleware_ip = str(settings.get("middleware_ip", PYTHON_IP)).strip()
-        ipaddress.ip_address(middleware_ip)
-        PYTHON_IP = middleware_ip
-        RFID_ENDPOINT = f"http://{PYTHON_IP}:{PYTHON_PORT}/api/rfid"
-
-        timeout = float(settings.get("tag_timeout", TAG_TIMEOUT))
-        if 0.5 <= timeout <= 60:
-            TAG_TIMEOUT = timeout
-            IDENTIFICATION_REARM_TIMEOUT = timeout
-
-        relay_duration = float(settings.get("relay_on_duration", RELAY_ON_DURATION))
-        if 0.1 <= relay_duration <= 60:
-            RELAY_ON_DURATION = relay_duration
-
         notify_interval = int(
             settings.get("empty_items_notify_interval", EMPTY_ITEMS_NOTIFY_INTERVAL)
         )
@@ -586,9 +634,38 @@ def load_saved_settings():
         ).strip()
         if notify_message and len(notify_message) <= 1000:
             EMPTY_ITEMS_NOTIFY_MESSAGE = notify_message
+    except (TypeError, ValueError):
+        print("[SETTINGS] Saved empty-item notification settings are invalid; using defaults.")
+
+    try:
+        reader_ip = str(settings.get("reader_ip", READER_IP)).strip()
+        ipaddress.ip_address(reader_ip)
+        READER_IP = reader_ip
+        username = settings.get("reader_username")
+        password = settings.get("reader_password")
+        READER_USERNAME = username.strip() if isinstance(username, str) else ""
+        READER_PASSWORD = password if isinstance(password, str) else ""
+        READER_PORT = int(settings.get("reader_port", READER_PORT))
+        READER_BASE_URL = f"https://{READER_IP}:{READER_PORT}"
+    except (TypeError, ValueError):
+        if has_credentials:
+            reader_connect_error = READER_CONNECT_ERROR
+        return False
+
+    try:
+        timeout = float(settings.get("tag_timeout", TAG_TIMEOUT))
+        if 0.5 <= timeout <= 60:
+            TAG_TIMEOUT = timeout
+            IDENTIFICATION_REARM_TIMEOUT = timeout
+
+        relay_duration = float(settings.get("relay_on_duration", RELAY_ON_DURATION))
+        if 0.1 <= relay_duration <= 60:
+            RELAY_ON_DURATION = relay_duration
 
     except (TypeError, ValueError):
         print("[SETTINGS] Saved settings are invalid; using defaults.")
+
+    return has_credentials
 
 
 def current_settings(include_password=False):
@@ -596,9 +673,8 @@ def current_settings(include_password=False):
         "reader_ip": READER_IP,
         "reader_username": READER_USERNAME,
         "reader_port": READER_PORT,
-        "middleware_ip": PYTHON_IP,
         "middleware_port": PYTHON_PORT,
-        "rfid_endpoint": RFID_ENDPOINT,
+        **middleware_addresses(),
         "tag_timeout": TAG_TIMEOUT,
         "relay_on_duration": RELAY_ON_DURATION,
         "empty_items_notify_interval": EMPTY_ITEMS_NOTIFY_INTERVAL,
@@ -614,13 +690,13 @@ def save_application_settings(settings):
     """Validate, apply, and persist the UI's reader/network configuration."""
 
     global READER_IP, READER_USERNAME, READER_PASSWORD
-    global READER_PORT, READER_BASE_URL, PYTHON_IP, RFID_ENDPOINT
+    global READER_PORT, READER_BASE_URL
     global TAG_TIMEOUT, IDENTIFICATION_REARM_TIMEOUT, RELAY_ON_DURATION
 
     reader_ip = str(settings.get("reader_ip", READER_IP)).strip()
-    middleware_ip = str(settings.get("middleware_ip", PYTHON_IP)).strip()
+    if not reader_ip:
+        raise ValueError(MISSING_READER_CREDENTIALS)
     ipaddress.ip_address(reader_ip)
-    ipaddress.ip_address(middleware_ip)
 
     reader_port = int(settings.get("reader_port", READER_PORT))
     timeout = float(settings.get("tag_timeout", TAG_TIMEOUT))
@@ -634,15 +710,14 @@ def save_application_settings(settings):
 
     reader_username = str(settings.get("reader_username", READER_USERNAME)).strip()
     reader_password = str(settings.get("reader_password") or READER_PASSWORD)
-    if not reader_username or not reader_password:
-        raise ValueError("Reader username and password are required.")
+    if not reader_username or not reader_password.strip():
+        raise ValueError(MISSING_READER_CREDENTIALS)
 
     persisted = {
         "reader_ip": reader_ip,
         "reader_username": reader_username,
         "reader_password": reader_password,
         "reader_port": reader_port,
-        "middleware_ip": middleware_ip,
         "tag_timeout": timeout,
         "relay_on_duration": relay_duration,
         "empty_items_notify_interval": EMPTY_ITEMS_NOTIFY_INTERVAL,
@@ -658,8 +733,6 @@ def save_application_settings(settings):
     READER_PASSWORD = reader_password
     READER_PORT = reader_port
     READER_BASE_URL = f"https://{READER_IP}:{READER_PORT}"
-    PYTHON_IP = middleware_ip
-    RFID_ENDPOINT = f"http://{PYTHON_IP}:{PYTHON_PORT}/api/rfid"
     TAG_TIMEOUT = timeout
     IDENTIFICATION_REARM_TIMEOUT = timeout
     RELAY_ON_DURATION = relay_duration
@@ -896,12 +969,19 @@ def initialize_gpos():
 # READER LOGIN
 # ============================================================
 
+def reader_credentials_available():
+    return all(value.strip() for value in (READER_IP, READER_USERNAME, READER_PASSWORD))
+
+
 def login_to_reader():
     """
     Login to FX9600 Local REST API.
 
     Zebra returns bearer token in the 'message' field.
     """
+
+    if not reader_credentials_available():
+        return None
 
     url = (
         f"{READER_BASE_URL}/cloud/localRestLogin"
@@ -923,30 +1003,10 @@ def login_to_reader():
 
         data = response.json()
 
-        token = data.get("message")
+        token = data.get("message") if isinstance(data, dict) else None
+        return token if isinstance(token, str) and token.strip() else None
 
-        if not token:
-
-            print(
-                "ERROR: Bearer token not found "
-                "in reader response."
-            )
-
-            print(data)
-
-            return None
-
-        return token
-
-    except requests.exceptions.RequestException as e:
-
-        print(
-            "\nERROR: Could not connect/login "
-            "to FX9600."
-        )
-
-        print(e)
-
+    except requests.exceptions.RequestException:
         return None
 
 
@@ -1776,13 +1836,27 @@ def health():
     return jsonify({
         "status": "ok",
         "reader_ip": READER_IP,
-        "rfid_endpoint": RFID_ENDPOINT,
+        **middleware_addresses(),
         "relay_gpo": RELAY_GPO,
         "relay_state": relay_state,
         "no_tag_gpo": NO_TAG_GPO,
         "no_tag_state": no_tag_state,
         "identification": identification_status()
     }), 200
+
+
+@app.route("/api/internet/status", methods=["GET"])
+def internet_status_api():
+    """Check whether the middleware can reach the configured ERP host."""
+    host = urlparse(NO_ITEMS_NOTIFY_URL).hostname
+    reachable = False
+    if host:
+        try:
+            with socket.create_connection((host, 443), timeout=2):
+                reachable = True
+        except OSError:
+            pass
+    return jsonify({"status": "success", "internet_available": reachable, "check_host": host}), 200
 
 
 # ============================================================
@@ -1823,10 +1897,14 @@ def history_page():
 def reader_status_api():
     return jsonify({
         "status": "success",
-        "connected": bool(reader_token),
+        "connected": bool(reader_token) and reader_connection_reachable is not False,
+        "connection_lost": reader_connection_lost,
+        "connect_error": reader_connect_error,
+        "empty_items_notice": empty_items_notice,
+        "start_error": reader_start_error,
         "reading": reader_inventory_running,
         "reader_ip": READER_IP,
-        "rfid_endpoint": RFID_ENDPOINT,
+        **middleware_addresses(),
     }), 200
 
 
@@ -1844,22 +1922,41 @@ def reader_ping_api():
         return jsonify({"status": "error", "reachable": False, "message": f"Unable to reach reader at {host}: {error}"}), 400
 
 
-@app.route("/api/reader/connect", methods=["POST"])
-def reader_connect_api():
-    global reader_token
+def connect_reader():
+    global reader_token, reader_start_error, reader_inventory_running
+    global reader_connection_reachable, reader_connection_lost, reader_connect_error
     token = login_to_reader()
     if not token:
-        return jsonify({"status": "error", "message": "Reader login failed. Check the address and credentials."}), 502
+        reader_connect_error = READER_CONNECT_ERROR if reader_credentials_available() else MISSING_READER_CREDENTIALS
+        return False
+    reader_connect_error = None
     reader_token = token
-    outputs_ready = initialize_gpos()
-    if outputs_ready:
+    reader_connection_reachable = True
+    reader_connection_lost = False
+    reader_start_error = None
+    if initialize_gpos():
         start_presence_monitor()
-    return jsonify({"status": "success", "connected": True, "reader_ip": READER_IP, "message": "Reader connected."}), 200
+        if not start_reader(reader_token):
+            reader_inventory_running = False
+            reader_start_error = "Reader connected, but scanning could not start. Click Start reading to retry."
+    else:
+        reader_start_error = "Reader connected, but the relay outputs could not be initialized. Retry Connect."
+    return True
+
+
+@app.route("/api/reader/connect", methods=["POST"])
+def reader_connect_api():
+    if not connect_reader():
+        return jsonify({"status": "error", "message": reader_connect_error}), 502
+    return jsonify({"status": "success", "connected": True, "reading": reader_inventory_running,
+                    "reader_ip": READER_IP, "message": reader_start_error or "Reader connected and scanning."}), 200
 
 
 @app.route("/api/reader/disconnect", methods=["POST"])
 def reader_disconnect_api():
     global reader_token
+    global reader_connect_error, reader_start_error
+    global reader_connection_reachable, reader_connection_lost
     global relay_state
     global no_tag_state
 
@@ -1879,6 +1976,10 @@ def reader_disconnect_api():
             no_tag_state = False if gpo4_off else None
 
     reader_token = None
+    reader_connect_error = None
+    reader_start_error = None
+    reader_connection_reachable = False
+    reader_connection_lost = False
     if gpo4_off:
         print("[GPO] GPO4 OFF")
     if not gpo1_off or not gpo4_off:
@@ -1947,71 +2048,91 @@ def update_reader_report_filter_api():
     except (TypeError, ValueError, OverflowError):
         return jsonify({"status": "error", "message": "Duration must be a whole number from 0 to 86400 seconds."}), 400
 
-    token = get_valid_token()
-    if not token:
-        return jsonify({"status": "error", "message": "Could not log in to the FX9600."}), 502
+    return update_reader_mode_settings(duration=duration)
 
-    try:
-        response = request_reader_mode("GET", token)
-        response.raise_for_status()
-        mode = response.json()
-        if isinstance(mode.get("operatingMode"), dict):
-            mode = mode["operatingMode"]
-        mode_type = str(mode.get("type", "")).upper()
-        if mode_type == "INVENTORY":
-            return jsonify({
-                "status": "error",
-                "message": "The reader is in INVENTORY mode, which uses Reporting Interval instead of Report Filter Duration.",
-            }), 409
 
-        report_filter = mode.get("reportFilter")
-        if not isinstance(report_filter, dict):
-            report_filter = {"type": "RADIO_WIDE"}
-        else:
-            report_filter = dict(report_filter)
-        report_filter["duration"] = duration
-        report_filter.setdefault("type", "RADIO_WIDE")
-        mode["reportFilter"] = report_filter
+def read_reader_mode(token):
+    response = request_reader_mode("GET", token)
+    response.raise_for_status()
+    mode = response.json()
+    if isinstance(mode, dict):
+        mode = mode.get("operatingMode", mode)
+    if not isinstance(mode, dict) or not mode.get("type"):
+        raise ValueError("Invalid operating mode returned by reader.")
+    return mode
 
-        was_running = reader_inventory_running
-        if was_running and not stop_reader(token):
-            return jsonify({"status": "error", "message": "Could not pause reader inventory to apply the setting."}), 502
 
-        update_error = None
+@app.route("/api/reader/antennas", methods=["GET", "POST"])
+def reader_antennas_api():
+    if not reader_token:
+        return jsonify(status="error", message="Connect the reader first."), 409
+    if request.method == "GET":
         try:
-            update_response = request_reader_mode("PUT", token, mode)
-            update_response.raise_for_status()
-        except requests.exceptions.RequestException as error:
-            update_error = error
+            mode = read_reader_mode(reader_token)
+            return jsonify(antennas=mode.get("antennas", []), transmitPower=mode.get("transmitPower", []))
+        except (requests.RequestException, ValueError) as error:
+            return jsonify(status="error", message=f"Could not read antenna settings: {error}"), 502
 
-        if was_running and not start_reader(reader_token or token):
-            return jsonify({
-                "status": "error",
-                "message": "The setting was sent, but inventory could not be restarted. Start reading from the UI.",
-            }), 502
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(status="error", message="Antenna settings are required."), 400
+    ports = data.get("antennas")
+    powers = data.get("transmitPower")
+    if (not isinstance(ports, list) or not ports
+            or any(type(port) is not int or not 1 <= port <= 4 for port in ports)
+            or len(set(ports)) != len(ports)):
+        return jsonify(status="error", message="Select distinct antenna ports from 1 to 4."), 400
+    if (not isinstance(powers, list) or len(powers) != len(ports)
+            or any(type(power) not in (int, float) or not 0 <= power <= 33 for power in powers)):
+        return jsonify(status="error", message="Enter one power from 0 to 33 dBm per port."), 400
+    return update_reader_mode_settings(antennas=ports, powers=powers)
 
-        if update_error is not None:
-            raise update_error
 
-        return jsonify({
-            "status": "success",
-            "duration": duration,
-            "message": f"Reader report filter set to {duration} second(s).",
-        }), 200
-    except (requests.exceptions.RequestException, ValueError, AttributeError) as error:
-        detail = getattr(getattr(error, "response", None), "text", "")
-        return jsonify({
-            "status": "error",
-            "message": f"Could not update the reader report filter. {detail[:250]}".strip(),
-        }), 502
+def update_reader_mode_settings(duration=None, antennas=None, powers=None):
+    with reader_mode_lock:
+        token = get_valid_token() if duration is not None else reader_token
+        if not token:
+            return jsonify(status="error", message="Could not log in to the FX9600."), 502
+        try:
+            mode = read_reader_mode(token)
+            if duration is not None:
+                if str(mode["type"]).upper() == "INVENTORY":
+                    return jsonify(status="error", message="The reader is in INVENTORY mode, which uses Reporting Interval instead of Report Filter Duration."), 409
+                report_filter = mode.get("reportFilter") or {}
+                report_filter.setdefault("type", "RADIO_WIDE")
+                report_filter["duration"] = duration
+                mode["reportFilter"] = report_filter
+                result = dict(duration=duration, message=f"Reader report filter set to {duration} second(s).")
+            else:
+                mode.update(antennas=antennas, transmitPower=powers)
+                result = dict(antennas=antennas, transmitPower=powers, message="Antenna settings applied.")
+            was_running = reader_inventory_running
+            if was_running and not stop_reader(token):
+                return jsonify(status="error", message="Could not pause inventory to apply settings."), 502
+            try:
+                response = request_reader_mode("PUT", token, mode)
+                response.raise_for_status()
+            finally:
+                resumed = not was_running or start_reader(reader_token or token)
+            if not resumed:
+                return jsonify(status="error", message="Settings applied. Start inventory again from the UI."), 502
+            return jsonify(status="success", **result)
+        except (requests.RequestException, ValueError, AttributeError) as error:
+            response = getattr(error, "response", None)
+            detail = response.text[:250] if response is not None else str(error)
+            return jsonify(status="error", message=f"Could not apply reader settings: {detail}"), 502
 
 
 @app.route("/api/rfid/start", methods=["POST"])
 def rfid_start_api():
+    global reader_start_error
     if not reader_token:
+        if not reader_credentials_available():
+            return jsonify(status="error", message=MISSING_READER_CREDENTIALS), 409
         return jsonify({"status": "error", "message": "Connect to the reader first."}), 409
     if not start_reader(reader_token):
         return jsonify({"status": "error", "message": "Could not start RFID inventory."}), 502
+    reader_start_error = None
     return jsonify({"status": "success", "reading": True, "message": "RFID reading started."}), 200
 
 
@@ -2039,7 +2160,11 @@ def update_settings_api():
         save_application_settings(data)
     except (OSError, TypeError, ValueError) as error:
         return jsonify({"status": "error", "message": str(error)}), 400
-    return jsonify({"status": "success", "settings": current_settings(), "message": "Settings saved."}), 200
+    connected = connect_reader()
+    return jsonify({
+        "status": "success", "settings": current_settings(), "connected": connected,
+        "message": (reader_start_error or "Settings saved. Reader connected and scanning.") if connected else reader_connect_error,
+    }), 200
 
 
 @app.route("/api/settings/empty-items-notification", methods=["POST"])
@@ -2643,7 +2768,7 @@ class FlaskServerThread(threading.Thread):
 
         print(
             f"[SERVER] Listening on {PYTHON_HOST}:{PYTHON_PORT} | "
-            f"reader endpoint: {RFID_ENDPOINT}"
+            f"reader endpoint: {middleware_addresses()['rfid_endpoint'] or 'unavailable'}"
         )
 
         self.server.serve_forever()
@@ -2681,6 +2806,9 @@ def shutdown_application(
     empty_items_monitor_stop.set()
     if empty_items_monitor_thread and empty_items_monitor_thread.is_alive():
         empty_items_monitor_thread.join(timeout=6)
+    reader_connection_monitor_stop.set()
+    if reader_connection_monitor_thread and reader_connection_monitor_thread.is_alive():
+        reader_connection_monitor_thread.join(timeout=12)
 
 
     # Stop accepting API calls before setting the final hardware output state.
@@ -2736,8 +2864,9 @@ def main():
     global server_thread
     global reader_token
     global empty_items_monitor_thread
+    global reader_connection_monitor_thread
 
-    load_saved_settings()
+    has_saved_reader_credentials = load_saved_settings()
     with rfid_events_lock:
         rfid_events.clear()
         rfid_events.extend(load_history()[:rfid_events.maxlen])
@@ -2797,9 +2926,16 @@ def main():
     )
     empty_items_monitor_thread.start()
 
+    reader_connection_monitor_stop.clear()
+    reader_connection_monitor_thread = threading.Thread(
+        target=reader_connection_monitor,
+        daemon=True,
+    )
+    reader_connection_monitor_thread.start()
+
     print(
         f"[APP] Ready | items={len(items)} | "
-        f"reader={READER_IP} | endpoint={RFID_ENDPOINT}"
+        f"reader={READER_IP} | endpoint={middleware_addresses()['rfid_endpoint'] or 'unavailable'}"
     )
 
     signal.signal(
@@ -2811,9 +2947,12 @@ def main():
         app
     )
 
-    server_thread.start()
+    if has_saved_reader_credentials:
+        connect_reader()
+    if reader_connect_error:
+        print(reader_connect_error)
 
-    print("[READER] Not connected. Use Connect in the UI to initialize the reader and GPO outputs.")
+    server_thread.start()
 
     try:
 

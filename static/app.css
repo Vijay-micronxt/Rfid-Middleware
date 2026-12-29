@@ -49,3 +49,50 @@
   }
 }
 .live-events-scroll{max-height:300px;overflow-y:auto;overflow-x:auto}.live-events-scroll .data-table thead th{position:sticky;top:0;z-index:2;background:#fff}
+.reader-loss-modal .modal-content{overflow:hidden;border-radius:8px;box-shadow:0 20px 55px rgba(16,26,43,.28)}
+.reader-loss-accent{height:8px;background:#f1c40f;flex:0 0 auto}
+.reader-loss-modal .modal-header{padding:24px 30px 10px;border:0;align-items:center}
+.reader-loss-modal .modal-title{font:700 21px Manrope,sans-serif;color:#17202d}
+.reader-loss-modal .modal-title i{color:#17202d}
+.reader-loss-modal .modal-body{padding:10px 30px 26px;font-size:15px;line-height:1.55;color:#303946}
+.reader-loss-modal .modal-body strong{font-size:16px;color:#171d26}
+.reader-loss-modal .modal-footer{padding:0 30px 26px;border:0}
+.reader-loss-modal .modal-footer .btn{padding:9px 18px;font-weight:600}
+.reader-loss-feedback{margin-top:18px;padding:10px 12px;border-radius:8px;background:#eef4ff;color:#365887;font-size:12px}
+.reader-loss-feedback.is-error{background:#fff0f1;color:#a52d3a}
+#reader-credentials-dialog {
+  width: min(26rem, 92vw);
+  margin: auto;
+  padding: 1.5rem;
+  border: 0;
+  border-radius: 12px;
+  box-shadow: 0 12px 40px #0003;
+}
+#reader-credentials-dialog::backdrop { background: rgb(0 0 0 / 50%); }
+#reader-credentials-dialog form { text-align: right; }
+#empty-items-notice:not([hidden]) {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 14px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 12px;
+  width: min(23rem, calc(100% - 28px));
+  max-height: 40vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 14px;
+  background: #fff4d6;
+  color: #492e05;
+  border: 1px solid #d89b36;
+  border-left: 5px solid #a75905;
+  border-radius: 10px;
+  box-shadow: 0 5px 18px #402b0b30;
+}
+#empty-items-notice strong { font-size: 1rem; }
+#empty-items-notice-message { margin-top: 3px; }
+@media (max-width: 575px) {
+  #empty-items-notice:not([hidden]) { width: calc(100% - 16px); right: 8px; }
+}
+@media(max-width:575.98px){.reader-loss-modal .modal-header{padding:20px 20px 8px}.reader-loss-modal .modal-title{font-size:17px}.reader-loss-modal .modal-body{padding:10px 20px 20px;font-size:13px}.reader-loss-modal .modal-footer{padding:0 20px 20px}}
