@@ -45,11 +45,79 @@
     return event.time || "—";
   }
 
+  const emptyItemsBanner = $("#empty-items-notice");
+  let lastEmptyItemsNotice = null;
+  $("#empty-items-dismiss").addEventListener("click", () => { emptyItemsBanner.hidden = true; });
+
+  function updateEmptyItemsNotice(notice) {
+    if (!notice) {
+      emptyItemsBanner.hidden = true;
+      lastEmptyItemsNotice = null;
+    } else if (notice.id !== lastEmptyItemsNotice) {
+      lastEmptyItemsNotice = notice.id;
+      emptyItemsBanner.hidden = false;
+      $("#empty-items-notice-message").textContent = notice.message;
+    }
+  }
+
+  let readerLossModalShown = false;
+  const credentialsDialog = $("#reader-credentials-dialog");
+  let shownCredentialsMessage = null;
+  let arrivingAtCredentials = page === "reader" && window.location.hash === "#reader-ip";
+  $("#credentials-setup").addEventListener("click", (event) => {
+    if (page === "reader") {
+      event.preventDefault();
+      credentialsDialog.close();
+      $("#reader-ip").focus();
+    }
+  });
+
+  function showCredentialsWarning(message) {
+    shownCredentialsMessage = message;
+    $("#reader-credentials-message").textContent = message;
+    if (!credentialsDialog.open) credentialsDialog.showModal();
+  }
+
+  function isCredentialsError(message) {
+    return message === "Check for credentials" || message === "can't connect check the reader credentials";
+  }
+
+  function handleConnectError(error) {
+    if (isCredentialsError(error.message)) showCredentialsWarning(error.message);
+    else toast(error.message, true);
+  }
+
   async function updateReaderChip() {
     const chip = $("#global-reader-state");
     if (!chip) return;
     try {
       const result = await api("/api/reader/status");
+      updateEmptyItemsNotice(result.empty_items_notice);
+      if (arrivingAtCredentials) {
+        arrivingAtCredentials = false;
+        shownCredentialsMessage = result.connect_error;
+        $("#reader-ip").focus();
+        window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+      }
+      if (result.connect_error) {
+        if (shownCredentialsMessage !== result.connect_error) showCredentialsWarning(result.connect_error);
+      } else {
+        shownCredentialsMessage = null;
+        if (credentialsDialog.open) credentialsDialog.close();
+      }
+      const readerLossModalElement = $("#reader-loss-modal");
+      if (result.connection_lost && !readerLossModalShown && readerLossModalElement) {
+        readerLossModalShown = true;
+        const internetLossModalElement = $("#internet-loss-modal");
+        if (internetLossModalElement) {
+          internetLossModalShown = false;
+          bootstrap.Modal.getInstance(internetLossModalElement)?.hide();
+        }
+        bootstrap.Modal.getOrCreateInstance(readerLossModalElement, { backdrop: "static", keyboard: false }).show();
+      } else if (!result.connection_lost) {
+        readerLossModalShown = false;
+        if (readerLossModalElement) bootstrap.Modal.getInstance(readerLossModalElement)?.hide();
+      }
       chip.classList.toggle("is-online", result.connected);
       chip.classList.toggle("is-offline", !result.connected);
       $("span:last-child", chip).textContent = result.connected ? (result.reading ? "Reader reading" : "Reader connected") : "Reader disconnected";
@@ -60,10 +128,11 @@
       const readingState = $("#reading-state");
       if (readingState) {
         readingState.innerHTML = `<i class="status-dot ${result.reading ? "online" : "offline"}"></i> ${result.reading ? "READING" : "STOPPED"}`;
-        $("#reading-hint").textContent = result.reading ? "Reader inventory is running. Tag events appear below." : "Start inventory to receive RFID tag events.";
+        $("#reading-hint").textContent = result.start_error || (result.reading ? "Reader inventory is running. Tag events appear below." : (result.connected ? "Click Start reading to resume scanning." : "Scanning starts when the reader connects."));
       }
       if ($("#reader-detail-ip")) $("#reader-detail-ip").textContent = result.reader_ip;
-      if ($("#reader-detail-callback")) $("#reader-detail-callback").textContent = result.rfid_endpoint;
+      if ($("#middleware-ip")) $("#middleware-ip").value = result.middleware_ip || "";
+      if ($("#reader-detail-callback")) $("#reader-detail-callback").textContent = result.rfid_endpoint || "Unavailable";
       const dashReader = $("#dash-reader");
       if (dashReader) {
         dashReader.textContent = result.connected ? "Connected" : "Offline";
@@ -72,6 +141,24 @@
     } catch (_) {
       chip.classList.add("is-offline");
       $("span:last-child", chip).textContent = "Backend unavailable";
+    }
+  }
+
+  let internetLossModalShown = false;
+  async function updateInternetStatus() {
+    const modalElement = $("#internet-loss-modal");
+    if (!modalElement) return;
+    try {
+      const result = await api("/api/internet/status");
+      if (result.internet_available) {
+        internetLossModalShown = false;
+        bootstrap.Modal.getInstance(modalElement)?.hide();
+      } else if (!internetLossModalShown && !readerLossModalShown) {
+        internetLossModalShown = true;
+        bootstrap.Modal.getOrCreateInstance(modalElement, { backdrop: "static", keyboard: false }).show();
+      }
+    } catch (_) {
+      // A local middleware request failure is not enough to claim internet loss.
     }
   }
 
@@ -225,19 +312,78 @@
       reader_ip: $("#reader-ip").value,
       reader_username: $("#reader-username").value,
       reader_password: $("#reader-password").value,
-      middleware_ip: $("#middleware-ip").value,
       relay_on_duration: Number($("#relay-on-duration").value),
     }) });
     $("#reader-password").value = "";
-    if ($("#reader-detail-callback")) $("#reader-detail-callback").textContent = result.settings.rfid_endpoint;
-    toast(result.message);
+    $("#middleware-ip").value = result.settings.middleware_ip || "";
+    if ($("#reader-detail-callback")) $("#reader-detail-callback").textContent = result.settings.rfid_endpoint || "Unavailable";
+    if (result.connected) toast(result.message);
+    else showCredentialsWarning(result.message);
     await updateReaderChip();
+  }
+
+  function setupAntennaForm() {
+    const form = $("#antenna-form");
+    const ports = $$(".antenna-row", form).map(row => ({
+      checkbox: $(".antenna-port", row),
+      power: $(".antenna-power", row),
+    }));
+    const status = $("#antenna-status");
+    const save = $("#antenna-save");
+    function updateControls() {
+      for (const { checkbox, power } of ports) power.disabled = !checkbox.checked;
+      save.disabled = !ports.some(port => port.checkbox.checked);
+    }
+    form.addEventListener("change", updateControls);
+
+    async function refresh() {
+      form.inert = true;
+      try {
+        const result = await api("/api/reader/antennas");
+        const active = result.antennas?.length ? result.antennas : [1, 2, 3, 4];
+        const powers = [].concat(result.transmitPower ?? []);
+        for (const { checkbox, power } of ports) {
+          const index = active.indexOf(Number(checkbox.value));
+          checkbox.checked = index >= 0;
+          power.value = checkbox.checked ? (powers[powers.length === 1 ? 0 : index] ?? "") : "";
+        }
+        updateControls();
+        status.textContent = "Loaded from the reader.";
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        form.inert = false;
+      }
+    }
+    $("#antenna-refresh").addEventListener("click", refresh);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const selected = ports.filter(port => port.checkbox.checked);
+      form.inert = true;
+      try {
+        const result = await api("/api/reader/antennas", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            antennas: selected.map(port => Number(port.checkbox.value)),
+            transmitPower: selected.map(port => port.power.valueAsNumber),
+          }),
+        });
+        status.textContent = result.message;
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        form.inert = false;
+      }
+    });
+    refresh();
   }
 
   function setupReaderPage() {
     const form = $("#reader-settings-form");
     if (!form) return;
-    form.addEventListener("submit", (event) => { event.preventDefault(); saveReaderSettings().catch((error) => toast(error.message, true)); });
+    setupAntennaForm();
+    form.addEventListener("submit", (event) => { event.preventDefault(); saveReaderSettings().catch(handleConnectError); });
     const emptyItemsNotificationForm = $("#empty-items-notification-form");
     if (emptyItemsNotificationForm) {
       emptyItemsNotificationForm.addEventListener("submit", async (event) => {
@@ -300,7 +446,7 @@
     });
     $("#reader-connect").addEventListener("click", async () => {
       try { const result = await api("/api/reader/connect", { method: "POST" }); toast(result.message); await updateReaderChip(); }
-      catch (error) { toast(error.message, true); }
+      catch (error) { handleConnectError(error); }
     });
     $("#reader-disconnect").addEventListener("click", async () => {
       try { const result = await api("/api/reader/disconnect", { method: "POST" }); toast(result.message); await updateReaderChip(); }
@@ -344,7 +490,7 @@
     if (!$("#rfid-events-body")) return;
     $("#rfid-start").addEventListener("click", async () => {
       try { const result = await api("/api/rfid/start", { method: "POST" }); toast(result.message); await updateReaderChip(); }
-      catch (error) { toast(error.message, true); }
+      catch (error) { handleConnectError(error); }
     });
     $("#rfid-stop").addEventListener("click", async () => {
       try { const result = await api("/api/rfid/stop", { method: "POST" }); toast(result.message); await updateReaderChip(); }
@@ -403,9 +549,52 @@
     $("#history-refresh").addEventListener("click", () => refreshHistory().catch((error) => toast(error.message, true)));
   }
 
+  function setupReaderLossActions() {
+    const pingButton = $("#reader-loss-ping");
+    const reconnectButton = $("#reader-loss-reconnect");
+    const feedback = $("#reader-loss-feedback");
+    if (!pingButton || !reconnectButton || !feedback) return;
+    const showFeedback = (message, isError = false) => {
+      feedback.textContent = message;
+      feedback.classList.remove("d-none", "is-error");
+      if (isError) feedback.classList.add("is-error");
+    };
+    pingButton.addEventListener("click", async () => {
+      pingButton.disabled = true;
+      showFeedback("Checking network reachability…");
+      try {
+        const result = await api("/api/reader/ping", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        showFeedback(result.message || "Reader is reachable.");
+      } catch (error) {
+        showFeedback(error.message || "Reader did not respond to the network check.", true);
+      } finally {
+        pingButton.disabled = false;
+      }
+    });
+    reconnectButton.addEventListener("click", async () => {
+      reconnectButton.disabled = true;
+      showFeedback("Trying to log in to the reader…");
+      try {
+        const result = await api("/api/reader/connect", { method: "POST" });
+        showFeedback(result.message || "Reader connected.");
+        await updateReaderChip();
+      } catch (error) {
+        showFeedback(error.message || "Could not reconnect to the reader.", true);
+        if (isCredentialsError(error.message)) showCredentialsWarning(error.message);
+      } finally {
+        reconnectButton.disabled = false;
+      }
+    });
+  }
+
 
   updateClock(); window.setInterval(updateClock, 30000);
-  updateReaderChip(); window.setInterval(updateReaderChip, 5000);
+  updateReaderChip(); window.setInterval(updateReaderChip, 1000);
+  updateInternetStatus(); window.setInterval(updateInternetStatus, 5000);
   if (page === "dashboard") { refreshDashboard().catch((error) => toast(error.message, true)); window.setInterval(() => refreshDashboard().catch(() => {}), 5000); }
-  setupItemsPage(); setupReaderPage(); setupRfidPage(); setupHistoryPage();
+  setupItemsPage(); setupReaderPage(); setupRfidPage(); setupHistoryPage(); setupReaderLossActions();
 })();
